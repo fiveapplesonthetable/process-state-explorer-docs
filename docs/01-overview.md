@@ -1,12 +1,13 @@
 # Process State Explorer — overview
 
 The **Process State Explorer** is a Perfetto UI feature for viewing Android's
-ActivityManager (AMS) process/service graph offline — the same data you'd get
-from `dumpsys activity`, but as a navigable timeline of snapshots with a graph
-view, a process list, binding/service tables, and a diff mode. It is built from
-a device-side Perfetto producer, a trace_processor importer plugin, and a UI
-plugin. This page explains what the feature is, the problem it solves, and how
-data flows across those three layers. Subsequent pages drill into each layer.
+ActivityManager (AMS) process / service / provider graph offline — the same data
+you'd get from `dumpsys activity`, but as a navigable timeline of snapshots with
+a graph view, a process list, service- and provider-binding tables, and a diff
+mode. It is built from a device-side Perfetto producer, a trace_processor
+importer plugin, and a UI plugin. This page explains what the feature is, the
+problem it solves, and how data flows across those three layers. Subsequent pages
+drill into each layer.
 
 ## The problem
 
@@ -25,8 +26,8 @@ device — awkward to capture at the right moment, impossible to scrub through
 time, and not correlated with the rest of a Perfetto trace. The Process State
 Explorer brings the same graph into Perfetto so you can inspect it offline,
 alongside scheduling, memory, and every other track, and step through a series of
-snapshots. The conceptual model behind importance — proc state, sched group,
-capabilities, and the binding/provider "adj source" mechanism — is covered in
+snapshots. The conceptual model behind importance — proc state, capabilities,
+and the binding/provider "adj source" mechanism — is covered in
 [process importance background](02-process-importance-background.md).
 
 ## End-to-end architecture
@@ -36,22 +37,22 @@ Three layers, each owned by a different part of the stack:
 ```mermaid
 flowchart TD
   subgraph Device["AOSP device (system_server)"]
-    AMS[ActivityManagerService<br/>process/service/binding state]
-    DS["android.activity_dumpsys<br/>ActivityDumpsysDataSource.java"]
+    AMS[ActivityManagerService<br/>process/service/provider state]
+    DS["android.process_state_snapshot<br/>ProcessStateSnapshotDataSource.java"]
     AMS -->|"walk under mAms lock"| DS
-    DS -->|"TracePacket.activity_manager_state<br/>(field 1002)"| TRACE[(Perfetto trace)]
+    DS -->|"TracePacket.process_state_snapshot<br/>(field 1002)"| TRACE[(Perfetto trace)]
   end
 
   subgraph TP["trace_processor"]
-    IMP["activity_manager_importer plugin<br/>(activity_manager_module.cc)"]
-    TBL["__intrinsic_android_am_snapshot<br/>__intrinsic_android_am_process<br/>__intrinsic_android_am_service<br/>__intrinsic_android_am_binding"]
+    IMP["process_state_importer plugin<br/>(process_state_module.cc)"]
+    TBL["__intrinsic_android_process_state_snapshot<br/>_process · _service · _service_binding<br/>_provider · _provider_binding"]
     IMP --> TBL
   end
 
   subgraph UI["Perfetto UI plugin (com.android.ProcessState)"]
-    SRC["dumpsys_source.ts<br/>_ps_* views"]
+    SRC["relations.ts<br/>_ps_* views"]
     CTRL["ProcessStateController"]
-    SURF["timeline track + details panel<br/>+ full page (#!/process_state)"]
+    SURF["timeline track + details panel<br/>(SplitPanel, no separate page)"]
     SRC --> CTRL --> SURF
   end
 
@@ -61,94 +62,88 @@ flowchart TD
 
 ### Layer 1 — device producer
 
-`ActivityDumpsysDataSource` is a Perfetto `DataSource` registered in
-system_server under the data-source name `android.activity_dumpsys`
-(`ActivityDumpsysDataSource.java:64`). When a tracing session that enables it
-starts, the instance's `onStart` posts the write onto a dedicated handler
-thread (`ActivityDumpsysDataSource.java:245`), then `writeActivityManagerState`
-walks AMS under the `mAms` lock and emits one `TracePacket` whose
-`activity_manager_state` extension (field **1002**) carries the snapshot
-(`ActivityDumpsysDataSource.java:140`). The producer writes raw `ProtoStream`
-field ids rather than generated stubs, so it builds on older trees with no
-vendored AMS proto. The wire shape is defined by the perfetto proto
-`ActivityManagerState` — `Process`, `Service`, and `Binding` sub-messages
-(`protos/third_party/android/frameworks/base/proto/tracing/frameworks_base_trace_packet.proto:115`).
+`ProcessStateSnapshotDataSource` is a Perfetto `DataSource` registered in
+system_server under the data-source name `android.process_state_snapshot`. When a
+tracing session that enables it starts, it walks AMS under the `mAms` lock and
+emits one `TracePacket` whose `process_state_snapshot` extension (field **1002**)
+carries the snapshot. It converts proc state through
+`ActivityManager.processStateAmToProto()` so the wire value is an
+`android.app.ProcessStateEnum`, and emits processes (with `oom_score`,
+`proc_state`, `capability_flags`), services, service bindings, and — new in this
+design — providers and provider bindings. The wire shape is defined by the
+perfetto proto `ProcessStateSnapshot`, modeled on the incremental
+`Android{Process,Service,Provider}StateChangedEvent` track events
+(`protos/third_party/android/frameworks/base/proto/tracing/frameworks_base_trace_packet.proto`).
 
 ### Layer 2 — trace_processor importer
 
-The `activity_manager_importer` plugin decodes field 1002 into four intrinsic
+The `process_state_importer` plugin decodes field 1002 into **six** intrinsic
 tables defined in
-`src/trace_processor/plugins/activity_manager_importer/tables.py`: one row per
-snapshot in `__intrinsic_android_am_snapshot`, with `__intrinsic_android_am_process`,
-`__intrinsic_android_am_service`, and `__intrinsic_android_am_binding`
-referencing it by `snapshot_id`. These are typed columns (pid, uid, name,
-`cur_adj`, `adj_tier`, `persistent`, `adj_source_pid`, `cur_proc_state`, etc.),
-not args-table key/value pairs, so the UI reads them without a pivot. See
-[the importer tables](trace-processor/02-tables.md).
+`src/trace_processor/plugins/process_state_importer/tables.py`: one row per
+snapshot in `__intrinsic_android_process_state_snapshot`, with
+`__intrinsic_android_process_state_process`, `_service`, `_service_binding`,
+`_provider`, and `_provider_binding` referencing it by `snapshot_id`. These are
+typed columns (pid, uid, name, `oom_score`, `proc_state`, `capabilities`,
+`persistent`, `adj_source_pid`, etc.), not args-table key/value pairs, so the UI
+reads them without a pivot. Enum-valued fields are **resolved to names in the
+importer** via the generated `<Enum>_Name()` helpers
+(`ProcessStateEnum_Name` / `ProcessCapabilityEnum_Name` /
+`OomChangeReasonEnum_Name`), so `proc_state` is stored as e.g.
+`"BOUND_FOREGROUND_SERVICE"` and `capabilities` as
+`"FOREGROUND_CAMERA | FOREGROUND_MICROPHONE"` — the UI keeps no enum tables of
+its own. See [the importer tables](trace-processor/02-tables.md).
 
 ### Layer 3 — UI plugin
 
-`ui/src/plugins/com.android.ProcessState/dumpsys_source.ts` is a thin projection
-of those intrinsic tables onto the `_ps_*` relations the explorer reads:
-`_ps_snapshot`, `_ps_process`, `_ps_service`, `_ps_binding`
-(`dumpsys_source.ts:38`). `index.ts` activates the plugin only when
-`buildProcessState` finds process rows (`index.ts:40`), then registers the
-timeline track, the `#!/process_state` page, and a sidebar entry
-(`index.ts:44`). A single `ProcessStateController` backs both surfaces — the
-light timeline details panel and the full page — so a selection in one is
-already reflected in the other. See [the UI architecture](ui/01-architecture.md).
+`ui/src/plugins/com.android.ProcessState/relations.ts` is a thin projection of
+those intrinsic tables onto the `_ps_*` relations the explorer reads:
+`_ps_snapshot`, `_ps_process`, `_ps_service`, `_ps_service_binding`,
+`_ps_provider`, `_ps_provider_binding` (`relations.ts:25`). Because enum fields
+already arrive as resolved names, this is a plain rename projection with no enum
+logic of its own. `index.ts` activates the plugin only when `buildProcessState`
+finds process rows (`index.ts:40`), then registers just the timeline track and a
+workspace entry (`index.ts:43`) — there is no separate page or sidebar item. A
+single `ProcessStateController` backs the timeline details panel, which is the
+whole explorer surface. See [the UI architecture](ui/01-architecture.md).
 
 ## How data arrives — two paths
 
 The intrinsic tables can be populated two ways (both handled in the importer,
 [parsing](trace-processor/03-parsing.md)):
 
-1. **One-shot dumpsys snapshot.** The `android.activity_dumpsys` producer emits a
-   single `ActivityManagerState` packet, anchoring the graph at t0. A directory
-   of dumps (the `--in-dir` series) yields multiple snapshot rows that become a
-   scrubable timeline; one dump is the single-snapshot case
-   (`dumpsys_source.ts:33`).
+1. **One-shot dumpsys snapshot.** The `android.process_state_snapshot` producer
+   emits a single `ProcessStateSnapshot` packet, anchoring the graph at t0. A
+   directory of dumps (the `--in-dir` series) yields multiple snapshot rows that
+   become a scrubbable timeline; one dump is the single-snapshot case. **Providers
+   and provider bindings are populated only from this one-shot path** (the
+   incremental provider track event has no bind/unbind lifecycle).
 2. **Reconstruction from oom-adj track events.** The importer keeps a running
-   AMS model from `process_state_changed_event` / `service_state_changed_event`
-   track events and emits a snapshot each time the oom-adj `seq_id` advances. In
-   that path `__intrinsic_android_am_snapshot.reason` records the
-   `OOM_ADJ_REASON` that triggered the recompute; it is unset (0) for one-shot
-   dumps (`tables.py:47`).
+   AMS model from `AndroidProcessStateChangedEvent` /
+   `AndroidServiceStateChangedEvent` track events and emits a snapshot each time
+   the oom-adj `seq_id` advances. In that path
+   `__intrinsic_android_process_state_snapshot.reason` records the
+   `OomChangeReasonEnum` name that triggered the recompute; it is NULL for
+   one-shot dumps (`tables.py`). `proc_state` is unified on `ProcessStateEnum`
+   (1000-based values) across both paths, so the two never disagree on naming.
 
-## Legacy fallback
-
-If a trace has no `ActivityManagerState` snapshot — either an older trace, or a
-trace_processor build without the `activity_manager_importer` plugin so the
-intrinsic table doesn't exist — `buildProcessState` falls back to aliasing the
-legacy `android_process_state_*` tables (produced by the older
-`android.process_state` data source) under the same `_ps_*` names, so old traces
-keep working unchanged (`dumpsys_source.ts:84`). The dumpsys path declares the
-device-state columns the legacy tables have but the snapshot lacks (e.g.
-`cur_sched_group`, `cur_capability`, `is_frozen`) as `NULL` so the explorer's
-projections resolve and render empty either way (`dumpsys_source.ts:53`).
-
-> **Known gap.** `ActivityManagerState` carries `Process`, `Service`, and
-> `Binding` only — **there is no provider message**, so content-provider
-> bindings are not in the snapshot. The UI's `_ps_provider` and
-> `_ps_provider_binding` are empty placeholder relations (`... WHERE 0`,
-> `dumpsys_source.ts:74`). Closing that across all three layers is the subject of
-> [add provider bindings](guides/02-add-provider-bindings.md).
+Provider bindings are now wired end to end (proto + importer + UI), populated
+from the one-shot dumpsys path; the reconstruction path still omits them.
 
 ## Where things live
 
 | Layer | Responsibility | Path |
 | --- | --- | --- |
-| Device producer | Walk AMS, emit `activity_manager_state` (field 1002) | `frameworks/base/services/core/java/com/android/server/am/ActivityDumpsysDataSource.java` |
-| Wire proto | `ActivityManagerState` shape | `protos/third_party/android/frameworks/base/proto/tracing/frameworks_base_trace_packet.proto` |
-| TP importer | Decode → `__intrinsic_android_am_*` tables | `src/trace_processor/plugins/activity_manager_importer/` (`tables.py`, `activity_manager_module.cc`) |
-| UI source | Project intrinsic tables → `_ps_*` views | `ui/src/plugins/com.android.ProcessState/dumpsys_source.ts` |
-| UI enums | Render AMS int enums as names | `ui/src/plugins/com.android.ProcessState/enums.ts` |
-| UI plugin | Track, page, panel, controller | `ui/src/plugins/com.android.ProcessState/` (`index.ts`, `page.ts`, `process_state_controller.ts`, ...) |
+| Device producer | Walk AMS, emit `process_state_snapshot` (field 1002) | `frameworks/base/services/core/java/com/android/server/am/ProcessStateSnapshotDataSource.java` |
+| Wire proto | `ProcessStateSnapshot` shape | `protos/third_party/android/frameworks/base/proto/tracing/frameworks_base_trace_packet.proto` |
+| TP importer | Decode → `__intrinsic_android_process_state_*` tables (resolve enums to names) | `src/trace_processor/plugins/process_state_importer/` (`tables.py`, `process_state_module.cc`, `process_state_importer.cc`) |
+| UI source | Project intrinsic tables → `_ps_*` views | `ui/src/plugins/com.android.ProcessState/relations.ts` |
+| Graph widget | Generic layered SVG node-graph | `ui/src/components/widgets/charts_svg/layered_graph.ts` |
+| UI plugin | Track, panel, controller, graph adapter | `ui/src/plugins/com.android.ProcessState/` (`index.ts`, `process_state_details_panel.ts`, `process_state_controller.ts`, `process_graph.ts`, ...) |
 
 ## Where to go next
 
 - [Process importance background](02-process-importance-background.md) — the
-  conceptual foundation: oom_adj, proc state, sched group, capabilities, and the
+  conceptual foundation: oom_adj, proc state, capabilities, and the
   binding/provider adj-source mechanism.
 - Device layer: [producer](device/01-producer.md),
   [proto schema](device/02-proto-schema.md),

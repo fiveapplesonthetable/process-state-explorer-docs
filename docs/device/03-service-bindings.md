@@ -1,11 +1,13 @@
 # Capturing service and binding edges
 
 The [producer](01-producer.md) turns ActivityManager's service graph into two
-proto repeated fields: `Service` nodes and `Binding` edges. This page is a deep
-dive on the second half of `writeActivityManagerState`
-(`frameworks/base/services/core/java/com/android/server/am/ActivityDumpsysDataSource.java:182`–`232`)
+proto repeated fields: `Service` nodes and `ServiceBinding` edges. This page is a
+deep dive on the service half of `writeProcessStateSnapshot`
+(`frameworks/base/services/core/java/com/android/server/am/ProcessStateSnapshotDataSource.java:202`–`251`)
 — how it assigns per-snapshot service ids, walks AMS to find services and their
-clients, and emits the edges. It assumes no prior knowledge of AMS internals.
+clients, and emits the edges. It assumes no prior knowledge of AMS internals. The
+parallel provider walk is covered in
+[content-provider bindings](04-provider-bindings.md).
 
 ## A 60-second tour of the AMS objects
 
@@ -16,44 +18,46 @@ The walk touches four AMS record types. You only need a high-level model:
   `Process` nodes (see [the proto schema](02-proto-schema.md)).
 - **`ServiceRecord`** — bookkeeping for one *service instance* (a started or
   bound `android.app.Service`): which process hosts it (`sr.app`), its name
-  (`sr.shortInstanceName`), and the set of clients connected to it. These become
-  `Service` nodes.
+  (`sr.shortInstanceName`), its foreground-service type
+  (`sr.foregroundServiceType`), and the set of clients connected to it. These
+  become `Service` nodes.
 - **`ConnectionRecord`** — one *connection* from a client to a service. It is the
   record behind a `bindService()` call: it carries the bind flags and a link to
-  the binding it belongs to. These become `Binding` edges.
+  the binding it belongs to. These become `ServiceBinding` edges.
 - **`ConnectionRecord.binding`** is an `AppBindRecord`, whose `client` field is
   the **client `ProcessRecord`** — the process that called `bindService`. That
   client's pid is what an edge points *from*.
 
 So an edge is: *client `ProcessRecord`* → (via `ConnectionRecord`/binding) →
 *`ServiceRecord`* → hosted by its owning *`ProcessRecord`*. The producer encodes
-that as `Binding{ client_pid, service_id, foreground }`, where `service_id`
-identifies a `Service` node emitted in the same packet.
+that as `ServiceBinding{ client_pid, service_id, foreground }`, where
+`service_id` identifies a `Service` node emitted in the same packet.
 
 ## Why per-snapshot ids
 
-A `Binding` must reference its `Service`. `ServiceRecord` has no small stable
-integer that's convenient and safe to put on the wire, and we don't want to leak
-or depend on process-global identifiers. Instead the producer mints a fresh,
-densely-numbered id for each `ServiceRecord` *within this one snapshot*, using an
-`IdentityHashMap` keyed by object identity:
+A `ServiceBinding` must reference its `Service`. `ServiceRecord` has no small
+stable integer that's convenient and safe to put on the wire, and we don't want
+to leak or depend on process-global identifiers. Instead the producer mints a
+fresh, densely-numbered id for each `ServiceRecord` *within this one snapshot*,
+using an `IdentityHashMap` keyed by object identity:
 
 ```java
 final IdentityHashMap<ServiceRecord, Integer> serviceIds = new IdentityHashMap<>();
 final ArrayList<ServiceRecord> services = new ArrayList<>();
 ```
-(`:185`–`186`)
+(`:204`–`205`)
 
 `IdentityHashMap` keys on reference identity (`==`), not `equals()` — exactly
 right here, since two distinct `ServiceRecord` objects are always distinct
 services even if some fields coincide, and it avoids calling `equals`/`hashCode`
 on AMS objects under the lock. The ids are meaningful **only inside the packet
-that defines them** (`Service.id` field 1 ←→ `Binding.service_id` field 2). The
-proto comment states this contract: *"Per-snapshot id, unique within this packet.
-Referenced by Binding."* (`frameworks_base_trace_packet.proto:133`). The importer
+that defines them** (`Service.id` field 1 ←→ `ServiceBinding.service_id`
+field 2). The proto comment states this contract: *"Per-snapshot id, unique
+within this packet."* (`frameworks_base_trace_packet.proto:143`). The importer
 preserves this by scoping the join to a `snapshot_id`
-(`__intrinsic_android_am_binding.service_id` → `__intrinsic_android_am_service.svc_id`
-within the same snapshot — see [the tables](../trace-processor/02-tables.md)).
+(`__intrinsic_android_process_state_service_binding.service_id` →
+`__intrinsic_android_process_state_service.svc_id` within the same snapshot — see
+[the tables](../trace-processor/02-tables.md)).
 
 ## The two-pass structure
 
@@ -75,15 +79,14 @@ for (int u = 0; u < maps.size(); u++) {
     for (int j = 0; j < byName.size(); j++) {
         final ServiceRecord sr = byName.valueAt(j);
         if (serviceIds.containsKey(sr)) {
-            continue;                       // de-dupe across user maps
+            continue;                          // de-dupe across user maps
         }
-        final int id = services.size() + 1; // ids start at 1
-        serviceIds.put(sr, id);
+        serviceIds.put(sr, services.size() + 1); // ids start at 1
         services.add(sr);
     }
 }
 ```
-(`:187`–`199`)
+(`:206`–`217`)
 
 The `containsKey` guard de-duplicates: the same `ServiceRecord` can be reachable
 through more than one map entry, and we want one node per service. Ids start at
@@ -94,23 +97,29 @@ through more than one map entry, and we want one node per service. Ids start at
 ```java
 for (int i = 0; i < services.size(); i++) {
     final ServiceRecord sr = services.get(i);
-    final long t = os.start(AMS_SERVICES);
+    final long t = os.start(PSS_SERVICES);
     os.write(S_ID, serviceIds.get(sr));
     os.write(S_OWNING_PID, sr.app != null ? sr.app.getPid() : 0);
     if (sr.shortInstanceName != null) {
-        os.write(S_SHORT_NAME, sr.shortInstanceName);
+        os.write(S_NAME, sr.shortInstanceName);
     }
+    os.write(S_FOREGROUND_SERVICE_TYPE, sr.foregroundServiceType);
     os.end(t);
 }
 ```
-(`:200`–`209`)
+(`:218`–`228`)
 
 `owning_pid` falls back to `0` when `sr.app` is null (a registered service with
-no live host process). `short_name` follows the same `has_*` discipline as
-elsewhere — written only when non-null (see the
+no live host process). `name` follows the same `has_*` discipline as elsewhere —
+written only when non-null (see the
 [zero-value gotcha](02-proto-schema.md#the-zero-value-gotcha)).
+`foreground_service_type` is `sr.foregroundServiceType` — the bitmask of
+`ServiceInfo.FOREGROUND_SERVICE_TYPE_*` (0 when the service is not a foreground
+service). It lands in `Service.foreground_service_type` (field 4) and lets the
+explorer distinguish, e.g., a `LOCATION` FGS from a `DATA_SYNC` one on the node
+itself, independent of any binding flag.
 
-### Pass 2 — write the `Binding` edges
+### Pass 2 — write the `ServiceBinding` edges
 
 For each service, the producer walks its connections. `sr.getConnections()`
 returns an `ArrayMap<IBinder, ArrayList<ConnectionRecord>>` — keyed by the
@@ -129,16 +138,16 @@ for (int c = 0; c < conns.size(); c++) {
         if (client == null) {
             continue;                          // skip connections with no client
         }
-        final long t = os.start(AMS_BINDINGS);
-        os.write(B_CLIENT_PID, client.getPid());
-        os.write(B_SERVICE_ID, serviceId);     // id from pass 1
-        os.write(B_FOREGROUND,
+        final long t = os.start(PSS_SERVICE_BINDINGS);
+        os.write(SB_CLIENT_PID, client.getPid());
+        os.write(SB_SERVICE_ID, serviceId);    // id from pass 1
+        os.write(SB_FOREGROUND,
                 (cr.getFlags() & Context.BIND_FOREGROUND_SERVICE) != 0);
         os.end(t);
     }
 }
 ```
-(`:210`–`231`)
+(`:229`–`250`)
 
 Three things to note:
 
@@ -149,9 +158,9 @@ Three things to note:
 - **Foreground flag.** `cr.getFlags() & Context.BIND_FOREGROUND_SERVICE`
   extracts whether the client bound with the foreground flag — a binding that
   contributes to keeping the service's process at a higher importance. It lands
-  in proto `Binding.foreground` (field 3), table `…am_binding.foreground`, and
-  the UI surfaces it as `flag_foreground_service`
-  (see [what affects importance](05-what-affects-importance.md)).
+  in proto `ServiceBinding.foreground` (field 3), table
+  `…process_state_service_binding.foreground`, and the UI surfaces it as
+  `foreground` (see [what affects importance](05-what-affects-importance.md)).
 
 ## Structure at a glance
 
@@ -160,27 +169,24 @@ flowchart TD
     A["mAms.mServices.mServiceMap (SparseArray by user)"] --> B["mServicesByInstanceName (ArrayMap)"]
     B --> C["ServiceRecord sr"]
     C -->|"IdentityHashMap: sr -> id (1..N)"| D["assign per-snapshot id"]
-    D --> E["write Service{ id, owning_pid=sr.app.pid, short_name }"]
+    D --> E["write Service{ id, owning_pid=sr.app.pid, name, foreground_service_type }"]
     C -->|"sr.getConnections()"| F["ConnectionRecord cr"]
     F -->|"cr.binding.client"| G["client ProcessRecord"]
     F -->|"cr.getFlags() & BIND_FOREGROUND_SERVICE"| H["foreground bool"]
-    G --> I["write Binding{ client_pid, service_id=id, foreground }"]
+    G --> I["write ServiceBinding{ client_pid, service_id=id, foreground }"]
     H --> I
 ```
 
-The whole walk is inside one `synchronized (mAms)` block (`:158`), so the
+The whole walk is inside one `synchronized (mAms)` block (`:178`), so the
 service list, the connection lists, and the client references are a consistent
 snapshot — no service can appear/disappear between assigning its id and writing
 its edges.
 
-## What is missing: providers
+## Providers follow the same shape
 
-This walk captures *service* bindings only. There is no equivalent pass over
-content-provider connections, and — as noted in
-[the proto schema](02-proto-schema.md#no-provider-message--by-design-a-gap) —
-no provider message on the wire to put them in. Adding them would mean a third
-discovery pass here (over AMS's provider records and their client connections),
-a new `Provider`/`ProviderBinding` sub-message and field numbers in the proto,
-matching importer parsing/tables, and UI views to replace the empty
-`_ps_provider*` placeholders. That cross-layer change is walked through in
-[add provider bindings](../guides/02-add-provider-bindings.md).
+The producer applies this exact two-pass structure a second time to content
+providers — discover + id each `ContentProviderRecord`, write `Provider` nodes,
+then walk each provider's `ContentProviderConnection`s for the
+`ProviderBinding` edges. That parallel walk, and why provider references hoist a
+host process's importance just like service bindings do, is the subject of
+[content-provider bindings](04-provider-bindings.md).

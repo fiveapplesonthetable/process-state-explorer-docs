@@ -1,134 +1,132 @@
 # Gaps and future work
 
-The Process State Explorer's `dumpsys activity` path is deliberately compact: it
-captures the graph structure and the oom-adj result, and leaves a set of richer
-fields as empty placeholders. This page is the prioritized backlog — what is
-missing, what each item would take across the three layers (producer proto +
-producer walk, importer table + parse, UI projection), and the user-visible
-payoff. Most items are small because the UI is already built for them; the work
-is almost entirely in *capture*. See
-[what affects importance](../device/05-what-affects-importance.md) for the full
-factor inventory this draws from.
+The Process State Explorer's `dumpsys activity` snapshot path is deliberately
+compact: it captures the process / service / provider graph and the oom-adj
+result, resolving enum fields to names in the importer so the UI is a thin
+projection. This page is the prioritized backlog — what is still missing, what
+each item would take across the three layers (producer proto + producer walk,
+importer table + parse, UI projection), and the user-visible payoff. Provider
+bindings, the old top gap, are now done end to end (see
+[how provider bindings are implemented](02-add-provider-bindings.md)) — the
+backlog below is re-prioritized around what's left.
 
 The three layers each item touches:
 
 ```mermaid
 graph LR
   A["1. producer<br/>proto msg + AMS walk<br/>(frameworks/base)"]
-  B["2. importer<br/>tables.py + module.cc"]
-  C["3. UI projection<br/>dumpsys_source.ts"]
-  D["UI render<br/>(usually already done)"]
+  B["2. importer<br/>tables.py + process_state_module.cc"]
+  C["3. UI projection<br/>relations.ts"]
+  D["UI render<br/>(details panel / graph)"]
   A --> B --> C --> D
 ```
 
-## P0 — Content-provider bindings (biggest)
+## P0 — Provider reconstruction in the track-event path
 
-The single largest semantic gap: a whole class of "who keeps whom alive" edges
-is invisible. See [provider bindings](../device/04-provider-bindings.md) for why
-it matters.
+Providers are populated only from the one-shot `dumpsys activity` snapshot. The
+importer's path 2 (`process_state_module.cc:181`) reconstructs a *series* of
+snapshots from `AndroidProcessStateChangedEvent` /
+`AndroidServiceStateChangedEvent` track events, but there is no
+`AndroidProviderStateChangedEvent` with a bind/unbind lifecycle, so provider
+edges vanish on any trace that has only the event stream (no t0 dumpsys packet).
 
-- **Producer/proto:** add `Provider { id, owning_pid, authority }` and
-  `ProviderBinding { client_pid, provider_id }` (or fold the client edge into a
-  repeated field) to `ActivityManagerState` as fields 4/5; walk AMS's
-  `mProviderMap` / `ContentProviderRecord` / `ContentProviderConnection` in
-  `writeActivityManagerState`, mirroring the existing service/binding loop.
-- **Importer:** add `__intrinsic_android_am_provider` and
-  `__intrinsic_android_am_provider_binding` tables in `tables.py`, and a parse
-  path in `activity_manager_module.cc` mirroring the service/binding parse.
-- **UI:** replace the two `WHERE 0` placeholder relations in `dumpsys_source.ts`
-  (`_ps_provider`, `_ps_provider_binding`) with `SELECT` projections of the new
-  intrinsic tables. **No graph code changes** — `process_graph.ts` already
-  queries them.
-- **Payoff:** provider edges (dashed blue) light up automatically, explaining
-  importance for hosts kept alive solely by provider references.
-- **How-to:** [Add provider bindings](02-add-provider-bindings.md).
+- **Producer:** add a provider state-change track event (bind/unbind, with
+  client pid, authority/provider key, stable flag) emitted from the
+  content-provider connection code, paralleling the service state-change event.
+- **Importer:** add a parse branch beside the service one
+  (`process_state_module.cc:223`) that maintains `providers_` /
+  `provider_bindings_` across events — interning a provider by (host, authority)
+  on bind and erasing the binding on unbind, exactly as services are handled.
+- **UI:** none — `relations.ts` and `process_graph.ts` already read the provider
+  views and draw the edges.
+- **Payoff:** provider edges (dashed) appear on the event-reconstructed snapshot
+  series too, not just the single dumpsys snapshot — closing the only remaining
+  asymmetry between the two paths.
 
-## P1 — Per-process device-state fields (sched group, capabilities, frozen/cached)
+## P1 — Foreground-service type in the importer / UI
 
-`_ps_process` declares `cur_sched_group`, `cur_capability`, `is_frozen`, and
-`cached_adj` as `NULL`. The `enums.ts` renderers (`SCHED_GROUP`, `CAPABILITY`
-bitmask) already fire on non-null values.
+`ProcessStateSnapshot.Service.foreground_service_type` is captured **on the
+wire** — the producer writes it from `sr.foregroundServiceType`
+(`ProcessStateSnapshotDataSource.java:226`) — but it stops there. The importer's
+`SERVICE_TABLE` (`tables.py:91`) has no column for it, so the one-shot parse
+(`process_state_module.cc:311`) drops it, and the `_ps_service` view
+(`relations.ts:35`) never exposes it.
 
-- **Producer/proto:** add `sched_group`, `capability`, `frozen`, `cached_adj`
-  int fields to `Process`; read `pr.getCurrentSchedulingGroup()`,
-  `pr.getCurCapability()`, the frozen flag, and the cached adj from
-  `ProcessRecord` in the existing process loop.
-- **Importer:** add the matching optional columns to
-  `__intrinsic_android_am_process` and populate them in the Path-1 parse.
-- **UI:** replace the four `NULL AS ...` literals in the `_ps_process` projection
-  with the real columns.
-- **Payoff:** capability flags (FG_LOCATION, BFSL…), sched group, and
-  frozen/cached state appear in the details grid and become sortable/filterable —
-  high signal for debugging why a process is or isn't throttled.
+- **Producer/proto:** done — `foreground_service_type` is field 4 of `Service`.
+- **Importer:** add a `foreground_service_type` column to `SERVICE_TABLE` (a
+  bitmask; resolve it to FGS-type names with a `ForegroundServiceTypeNames`
+  helper via `InternStripped`, the same pattern as `CapabilityNames`), and
+  populate it in the `snapshot.services()` loop.
+- **UI:** add the column to the `_ps_service` view and surface it in the service
+  detail card.
+- **Payoff:** the panel shows *which* FGS type (DATA_SYNC, LOCATION, CAMERA,
+  SHORT_SERVICE, …) is holding a process up — the common follow-up once a
+  foreground service binding is spotted.
 
-## P1 — Snapshot-level device-state fields
+## P1 — Per-process device-state fields (sched group, frozen, cached)
 
-`_ps_snapshot` pads `is_awake`, `unlocking`, `expanded_notification_shade`,
-`last_memory_level_normal`, `top_process_state`, `home_pid`, `heavy_weight_pid`,
-`previous_pid`, `dozing_ui_pid`, `idle_allowlist_appids` with `0`/`NULL`.
+`ProcessStateSnapshot.Process` carries pid, uid, name, oom_score, proc_state,
+capability_flags, persistent and adj_source_pid — all surfaced. Three
+importance-relevant fields are still **not captured** at all: the scheduling
+group, the frozen flag, and the cached-adj state.
 
-- **Producer/proto:** add these to a snapshot-level section of
-  `ActivityManagerState` (today the message has no top-level scalar fields — the
-  snapshot row's only real column is `ts`, plus the event-path `reason`).
-- **Importer:** add columns to `__intrinsic_android_am_snapshot` and populate.
-- **UI:** swap the literal `0`/`NULL` projections for the real columns.
-- **Payoff:** global device context (screen awake, keyguard, shade) and the
-  special-role pids that frequently explain a tier — e.g. why a process is at the
-  HOME or heavy-weight tier — become visible.
-
-## P2 — Foreground-service type capture
-
-`enums.ts` already has the full `FGS_TYPE` bitmask (DATA_SYNC, LOCATION, CAMERA,
-SHORT_SERVICE, …) and the `fg_service_types` / `foreground_service_type`
-renderer columns, but the AM snapshot carries no FGS-type field.
-
-- **Producer/proto:** add `foreground_service_type` to `Service` (or to
-  `Process`), read from the `ServiceRecord`'s current FGS type bitmask.
-- **Importer:** add the column to `__intrinsic_android_am_service` and populate.
-- **UI:** surface it in the `_ps_service` projection / service detail grid.
-- **Payoff:** the grid shows *which* FGS type is holding a process up, the most
-  common follow-up question once an FG service binding is spotted.
+- **Producer/proto:** add `sched_group`, `frozen`, `cached_adj` (or a cached
+  flag) to `Process` and read them from `ProcessRecord` in the existing process
+  loop. `sched_group` is an enum — write the proto-enum value.
+- **Importer:** add columns to `PROCESS_TABLE` and populate in the Path-1 parse
+  (and Path-2 if the track event carries them). Enums are resolved to names via
+  an `InternStripped` helper, the same as `proc_state` / `capabilities`.
+- **UI:** add the columns to the `_ps_process` view, `DEFAULT_PROC_COLS`, and the
+  state card.
+- **Payoff:** sched group and frozen/cached state become visible and
+  sortable/filterable — high signal for debugging why a process is or isn't
+  throttled. (See [add a field](01-add-a-field.md), which uses `sched_group` as
+  its worked example.)
 
 ## P2 — UID grouping
 
-`_ps_uid` is an empty `WHERE 0` placeholder. The legacy alias path maps it to
-`android_process_state_uid`, so the contract exists.
+There is no uid-level rollup. Processes sharing a uid can only be eyeballed in
+the per-process grid; there is no aggregate view or `_ps_uid` relation.
 
 - **Producer/proto:** add a `Uid { uid, ... }` repeated message (uid-level proc
-  state / capability aggregates).
-- **Importer:** add `__intrinsic_android_am_uid` and parse.
-- **UI:** project it into `_ps_uid`.
-- **Payoff:** uid-level grouping/rollups in the explorer (multiple processes
-  sharing a uid analyzed together).
+  state / capability aggregates), or derive it in the importer from the existing
+  per-process rows.
+- **Importer:** add `__intrinsic_android_process_state_uid` (or compute the
+  rollup in SQL) and project it.
+- **UI:** add a `_ps_uid` view and a uid grouping affordance in the panel.
+- **Payoff:** uid-level grouping/rollups (multiple processes sharing a uid
+  analyzed together).
 
-## P3 — Multiple-snapshot richness (event-path parity)
+## P2 — Multiple-snapshot richness on the dumpsys path
 
-The dumpsys path emits **one** snapshot at t0 (`onStart` → `scheduleEmit`). The
-importer's Path 2 already reconstructs a *series* of snapshots from
-`process_state_changed_event` / `service_state_changed_event` track events,
-advancing on the oom-adj `seq_id` and tagging each with an `OOM_ADJ_REASON`. The
-UI's snapshot nav and diff mode are built for a series.
+The dumpsys path emits **one** snapshot at session start (`onStart` →
+`scheduleEmit`, `ProcessStateSnapshotDataSource.java:308`). The importer's path 2
+already reconstructs a *series* from the oom-adj event stream, advancing on the
+`seq_id` and tagging each snapshot with an `OomChangeReasonEnum` reason — and the
+panel's prev/next snapshot navigation and diff highlighting are built for a
+series.
 
 - **Producer:** emit periodic or change-triggered dumpsys snapshots (not just at
-  session start), so the dumpsys path also produces a scrubbable timeline.
-- **Importer/UI:** no change — both already handle multiple snapshots and the
-  per-snapshot `reason`.
-- **Payoff:** the dumpsys path gains the same "vs previous (auto)" / pinned diff
-  experience the event path enjoys, turning a single static graph into a timeline
-  of importance changes.
+  session start), so the dumpsys path also produces a scrubbable series.
+- **Importer/UI:** none — both already handle multiple snapshots and the
+  per-snapshot `reason`; the panel's `goToSnapshot` already keeps the timeline
+  slice selection and the panel in sync.
+- **Payoff:** the dumpsys path gains the same multi-snapshot diff experience the
+  event path enjoys, turning a single static graph into a timeline of importance
+  changes.
 
 ## Priority summary
 
-| Item | Layers touched | UI already built? | Payoff |
+| Item | Layers touched | Already partly done? | Payoff |
 | --- | --- | --- | --- |
-| Provider bindings (P0) | proto+walk, importer, 1-line UI | Yes (graph + render + legend) | Whole missing edge class |
-| Per-process device state (P1) | proto+walk, importer, UI literals | Yes (enum renderers) | Capabilities / sched / frozen visible |
-| Snapshot device state (P1) | proto+walk, importer, UI literals | Yes (columns) | Global context + special pids |
-| FGS type (P2) | proto+walk, importer, UI | Yes (FGS_TYPE renderer) | Which FGS holds a proc up |
-| UID grouping (P2) | proto+walk, importer, UI | Partial (alias path) | uid rollups |
-| Multiple snapshots (P3) | producer only | Yes (nav + diff) | Timeline + diff on dumpsys path |
+| Provider reconstruction in event path (P0) | new track event + importer parse | Proto/importer/UI for the one-shot path done | Provider edges on event-only traces |
+| FGS type surfacing (P1) | importer + UI | Yes — already on the wire | Which FGS holds a proc up |
+| Per-process sched/frozen/cached (P1) | proto+walk, importer, UI | Pattern established | Throttling state visible |
+| UID grouping (P2) | proto/importer + UI | No | uid rollups |
+| Multiple dumpsys snapshots (P2) | producer only | UI/importer ready | Timeline + diff on dumpsys path |
 
-The recurring theme: the UI is consistently ahead of the capture. Every item
-above is a producer/proto/importer change feeding a column, renderer, or query
-the UI already has. Start with provider bindings — biggest payoff, and the graph
-code is done.
+The recurring theme is unchanged: the UI and importer are consistently ahead of
+the capture, and enum naming now lives entirely in the importer. The cheapest win
+is **FGS type** — already on the wire, needing only an importer column and a view
+line. The biggest semantic win is **provider reconstruction in the event path**,
+which needs a new platform track event to reach parity with the one-shot path.

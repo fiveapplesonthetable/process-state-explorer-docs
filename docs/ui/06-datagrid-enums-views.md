@@ -1,102 +1,115 @@
-# The tabular layer — DataGrid helpers, enum renderers, and `_ps_*` views
+# The tabular layer — DataGrid helpers and the `_ps_*` views
 
 Alongside the graph, the explorer shows the raw snapshot as sortable,
-filterable tables. Three files make that work: `dumpsys_source.ts` projects the
-trace_processor intrinsic tables onto the stable `_ps_*` relations the UI reads;
-`grid_helpers.ts` turns a list of column names into a `DataGrid` schema (with
-pid links) and wraps a grid in a card; and `enums.ts` translates the raw integer
-enum/flag columns into human-readable names without ever destroying the queryable
-raw value. This page covers all three.
+filterable tables. Two files make that work: `relations.ts` projects the
+trace_processor intrinsic tables onto the stable `_ps_*` relations the UI reads,
+and `grid_helpers.ts` turns a list of column names into a `DataGrid` schema (with
+pid links) and wraps a grid in a card.
 
-## `dumpsys_source.ts` — projecting intrinsics onto `_ps_*`
+**There is no `enums.ts` any more.** The old UI carried hand-maintained enum/flag
+maps and an `ENUM_RENDERERS` table to turn raw integer columns into names. That
+file was **deleted**: the [`process_state_importer`](../trace-processor/01-overview.md)
+now resolves every enum to its name *in the importer* (via the generated
+`ProcessStateEnum_Name` / `ProcessCapabilityEnum_Name` / `OomChangeReasonEnum_Name`
+helpers), so `proc_state`, `capabilities` and the snapshot `reason` arrive as
+display strings. The UI keeps no enum maps and does no enum rendering.
+
+## `relations.ts` — projecting intrinsics onto `_ps_*`
 
 The data behind `dumpsys activity` arrives as a `TracePacket` extension
-(`activity_manager_state`, field 1002) decoded by the
-[`activity_manager_importer`](../trace-processor/01-overview.md) plugin into
-`__intrinsic_android_am_*` tables. `dumpsys_source.ts` is a *thin projection* of
-those typed tables onto the `_ps_*` relations the explorer reads, so the same
-graph/table/details UX renders with no args-table pivot.
+(`process_state_snapshot`, field 1002) decoded by the
+[`process_state_importer`](../trace-processor/01-overview.md) plugin into the six
+`__intrinsic_android_process_state_*` tables. `relations.ts` is a *thin
+projection* of those typed tables onto the `_ps_*` relations the explorer reads,
+so the graph/table/details UX renders with no args-table pivot. It is a plain
+rename projection with **no enum logic of its own** — the enum fields are already
+resolved name strings.
 
-Each `ActivityManagerState` packet is one row in `_ps_snapshot`; its 0-based id
-keys the process/service/binding rows. The snapshot view also **declares the
-device-state columns the dumpsys snapshot doesn't carry** as `0`/`NULL` so
-downstream projections resolve and render empty (`dumpsys_source.ts:42`):
+Each `ProcessStateSnapshot` packet is one row in `_ps_snapshot`; its id keys the
+process/service/binding/provider rows. The snapshot view selects `id`, `ts` and
+the already-resolved `reason` string (`relations.ts:26`):
 
 ```sql
 CREATE PERFETTO VIEW _ps_snapshot AS
- SELECT id, ts, COALESCE(reason, 0) AS oom_adj_reason, 0 AS is_awake, 0 AS unlocking,
-   0 AS expanded_notification_shade, 0 AS last_memory_level_normal,
-   NULL AS top_process_state, NULL AS home_pid, NULL AS heavy_weight_pid,
-   NULL AS previous_pid, NULL AS dozing_ui_pid, NULL AS idle_allowlist_appids
- FROM __intrinsic_android_am_snapshot
+ SELECT id, ts, reason
+ FROM __intrinsic_android_process_state_snapshot
 ```
 
-The process view performs the two **proto→view column renames** the rest of the
-stack expects, and declares the per-process device-state fields absent from the
-snapshot as `NULL` (`dumpsys_source.ts:53`):
+The process view passes the importer's columns through directly — no renames
+beyond the table source (`relations.ts:30`):
 
 ```sql
 CREATE PERFETTO VIEW _ps_process AS
- SELECT snapshot_id, pid, uid, name AS process_name, cur_adj,
-   adj_tier AS adj_type, persistent, adj_source_pid, cur_proc_state,
-   NULL AS cur_sched_group, NULL AS cur_capability,
-   NULL AS is_frozen, NULL AS cached_adj
- FROM __intrinsic_android_am_process
+ SELECT snapshot_id, pid, uid, name, oom_score, proc_state, capabilities,
+        persistent, adj_source_pid
+ FROM __intrinsic_android_process_state_process
 ```
 
-`adj_tier` becomes `adj_type`; separately the binding view renames the proto's
-`foreground` to `flag_foreground_service` (`dumpsys_source.ts:67`). Services
-expose `svc_id AS service_id`. Content providers are not in the proto, so the
-**provider relations are empty placeholders** built with `WHERE 0`
-(`dumpsys_source.ts:74`) — this is the dead path the
-[graph adapter's provider query](04-process-graph-adapter.md) joins against:
+`oom_score` (the numeric oom-adj), `proc_state` (a `ProcessStateEnum` *name* like
+`BOUND_FOREGROUND_SERVICE`) and `capabilities` (a `ProcessCapabilityEnum` *name*
+mask like `FOREGROUND_CAMERA | FOREGROUND_MICROPHONE`) are exactly the columns the
+graph, list and state card read. Services expose `svc_id AS service_id` and the
+new `name` column; the service-binding view exposes `foreground`
+(`relations.ts:35`). **All backward-compatibility is gone** — there is no longer
+any legacy `android_process_state_*` alias path, no `WHERE 0` placeholder views,
+and no device-state columns declared as `0`/`NULL`.
+
+Providers and provider bindings are **real, populated relations** now
+(`relations.ts:43`):
 
 ```sql
-CREATE PERFETTO TABLE _ps_provider AS
- SELECT 0 AS snapshot_id, 0 AS provider_id, 0 AS owning_pid, '' AS authority
- WHERE 0
-CREATE PERFETTO TABLE _ps_provider_binding AS
- SELECT 0 AS snapshot_id, 0 AS provider_id, 0 AS client_pid WHERE 0
+CREATE PERFETTO VIEW _ps_provider AS
+ SELECT snapshot_id, provider_id, owning_pid, authority
+ FROM __intrinsic_android_process_state_provider
+
+CREATE PERFETTO VIEW _ps_provider_binding AS
+ SELECT snapshot_id, provider_id, client_pid, stable
+ FROM __intrinsic_android_process_state_provider_binding
 ```
 
-`buildProcessState(engine)` (`dumpsys_source.ts:99`) is the activation gate. It
-counts `__intrinsic_android_am_snapshot`; on success it runs `INTRINSIC_SQL`,
-otherwise it falls back to `ALIAS_SQL`, the **legacy path** that aliases the
-older `android_process_state_*` tables (from the `android.process_state` data
-source) under the same `_ps_*` names so old traces keep working
-(`dumpsys_source.ts:84`). The `try/catch` around the count handles an older
-trace_processor where the intrinsic table doesn't exist at all. The function
-returns the `_ps_process` row count; `0` means no process-state data and the
-plugin should not activate.
+`buildProcessState(engine)` (`relations.ts:57`) is the activation gate. It runs
+the `SETUP_SQL` views inside a `try/catch`; if the intrinsic tables don't exist
+(a trace_processor without the `process_state_importer` plugin), it returns `0`
+and the plugin stays inactive. On success it counts `_ps_process` and returns
+that row count; `0` means no process-state data and the plugin should not
+activate.
 
 ### Intrinsic → `_ps_*` → UI column map
 
 | intrinsic column | `_ps_*` view column | UI use |
 |---|---|---|
-| `__am_snapshot.id` | `_ps_snapshot.id` | snapshot key / timeline nav |
-| `__am_snapshot.reason` | `_ps_snapshot.oom_adj_reason` | `OOM_ADJ_REASON` rendered in details |
-| `__am_process.name` | `_ps_process.process_name` | node label / grid |
-| `__am_process.cur_adj` | `_ps_process.cur_adj` | graph tier (column) |
-| `__am_process.adj_tier` | `_ps_process.adj_type` | adj tier string in details |
-| `__am_process.adj_source_pid` | `_ps_process.adj_source_pid` | "why alive" pid link |
-| `__am_process.cur_proc_state` | `_ps_process.cur_proc_state` | `PROCESS_STATE` name |
-| `__am_service.svc_id` | `_ps_service.service_id` | binding join key |
-| `__am_service.owning_pid` | `_ps_service.owning_pid` | edge target (host) |
-| `__am_binding.foreground` | `_ps_binding.flag_foreground_service` | FG-edge colour / `max()` agg |
-| `__am_binding.client_pid` | `_ps_binding.client_pid` | edge source (client) |
-| *(none — proto has no provider)* | `_ps_provider*` (empty) | provider edges (gap) |
+| `…_snapshot.id` | `_ps_snapshot.id` | snapshot key / timeline nav |
+| `…_snapshot.reason` | `_ps_snapshot.reason` | `OomChangeReasonEnum` name in title / slice |
+| `…_process.name` | `_ps_process.name` | node label / grid |
+| `…_process.oom_score` | `_ps_process.oom_score` | graph tier (column) + state card |
+| `…_process.proc_state` | `_ps_process.proc_state` | `ProcessStateEnum` name (string) |
+| `…_process.capabilities` | `_ps_process.capabilities` | `ProcessCapabilityEnum` name mask (string) |
+| `…_process.adj_source_pid` | `_ps_process.adj_source_pid` | "why alive" pid link |
+| `…_service.svc_id` | `_ps_service.service_id` | binding join key |
+| `…_service.owning_pid` | `_ps_service.owning_pid` | edge target (host) |
+| `…_service.name` | `_ps_service.name` | edge name / grid |
+| `…_service_binding.foreground` | `_ps_service_binding.foreground` | FG-edge colour / `max()` agg |
+| `…_service_binding.client_pid` | `_ps_service_binding.client_pid` | edge source (client) |
+| `…_provider.authority` | `_ps_provider.authority` | provider edge name |
+| `…_provider.owning_pid` | `_ps_provider.owning_pid` | provider edge target |
+| `…_provider_binding.client_pid` | `_ps_provider_binding.client_pid` | provider edge source |
+| `…_provider_binding.stable` | `_ps_provider_binding.stable` | provider-binding column |
+
+(`…` abbreviates `__intrinsic_android_process_state`.)
 
 ## `grid_helpers.ts` — schemas and cards
 
-`gridSchema(columns, onPidClick?, renderers?)` (`grid_helpers.ts:27`) builds a
+`gridSchema(columns, onPidClick?, renderers?)` (`grid_helpers.ts:26`) builds a
 `DataGrid` `SchemaRegistry` with one column per field. Its `cellRenderer`
-resolution order is the key design point (`grid_helpers.ts:53`): a
-caller-supplied per-column renderer first, then the shared `ENUM_RENDERERS` map,
-then a pid-link renderer for pid-like columns, else the raw value. A column is
-"pid-like" if it is one of `pid`, `client_pid`, `server_pid`, `owning_pid`,
-`source_pid`, `host_pid` (`grid_helpers.ts:40`). Pid cells render as links that
-drive selection via `onPidClick`, with `0`/null shown as an em-dash because 0
-means "no process" (a global/system event), not a navigable pid:
+resolution order is the key design point (`grid_helpers.ts:52`): a
+caller-supplied per-column renderer first (e.g. the diff
+[`deltaRenderer`](05-page-and-panel.md)), then a pid-link renderer for pid-like
+columns, else the raw value. **There is no `ENUM_RENDERERS` step** — enum columns
+already arrive as resolved name strings from the importer, so there is nothing to
+map. A column is "pid-like" if it is one of `pid`, `client_pid`, `server_pid`,
+`owning_pid`, `source_pid`, `host_pid` (`grid_helpers.ts:39`). Pid cells render
+as links that drive selection via `onPidClick`, with `0`/null shown as an em-dash
+because 0 means "no process" (a global/system event), not a navigable pid:
 
 ```ts
 (value) =>
@@ -105,11 +118,11 @@ means "no process" (a global/system event), not a navigable pid:
     : m('a.pf-ps-link', {onclick: () => onPidClick(Number(value))}, String(value))
 ```
 
-Caller renderers receive both the value *and* the row, so a diff renderer can
-read sibling fields (e.g. a baseline value) — see
-[diff mode](07-diff-mode.md).
+Caller renderers receive both the value *and* the row, so a renderer can read
+sibling fields if needed — though the diff renderer doesn't, since the delta is
+encoded in the cell value itself.
 
-`gridCard(title, cols, rows, ds, onPid)` (`grid_helpers.ts:73`) wraps a grid in a
+`gridCard(title, cols, rows, ds, onPid)` (`grid_helpers.ts:71`) wraps a grid in a
 labelled card, or shows a "— none —" placeholder when empty. It deliberately uses
 the **controlled `columns` prop, not `initialColumns`**: `DataGrid` reads
 `initialColumns` only once at init, so a reused instance would keep a previous
@@ -118,48 +131,9 @@ render. The comment also notes this avoids needing a per-card Mithril `key`,
 which would clash with the unkeyed siblings in the panel and crash with "vnodes
 must either all/none have keys".
 
-## `enums.ts` — raw ints to names, suffix-free
-
-The data source records AMS enums as raw ints; `enums.ts` maps them to platform
-names for display only. The header is explicit: the raw value always stays in the
-table (queryable/sortable); these maps only drive what the grids **show**, and
-the values mirror the platform exactly (`ProcessStateEnum`, `ProcessList`,
-`ActivityManagerInternal`, `ActivityManager`, `ServiceInfo`, `app_enums.proto`).
-
-There are two helper kinds. `scalar(map, v)` (`enums.ts:165`) handles
-single-valued enums — `PROCESS_STATE`, `SCHED_GROUP`, `OOM_ADJ_REASON`,
-`RESTRICTION_LEVEL`, `STANDBY_BUCKET` — returning the mapped name, or the raw
-number stringified if unknown, or `''` for null/empty. `bits(masks, v)`
-(`enums.ts:173`) handles bitmasks — `CAPABILITY`, `FGS_TYPE`, `HOSTING_TYPE` —
-joining set flag names with `' | '`, returning `'none'` for zero, and crucially
-**never silently dropping unknown bits**: any leftover bits are appended as a
-single `0xNN` token:
-
-```ts
-const known = masks.reduce((acc, [bit]) => acc | bit, 0);
-const extra = n & ~known; // bits we don't have a name for
-if (extra !== 0) on.push(`0x${extra.toString(16)}`);
-return on.join(' | ');
-```
-
-Note both helpers now show the **name without the numeric suffix** — the raw int
-is gone from the displayed string but stays in the column for sorting/filtering.
-
-`ENUM_RENDERERS` (`enums.ts:215`) is the column-name→renderer map `gridSchema`
-consults. It is built by iterating the column-name groups (`PROC_STATE_COLS`,
-`SCHED_GROUP_COLS`, `CAPABILITY_COLS`, `FGS_TYPE_COLS`, `HOSTING_COLS`) plus the
-singletons `oom_adj_reason`, `restriction_level`, `standby_bucket`. This is why
-any grid showing, say, `cur_proc_state` or `cur_capability` renders the friendly
-name automatically with no per-call wiring. Finally, plain-string variants
-(`procStateName`, `schedGroupName`, `capabilityNames`, `fgsTypeNames`,
-`hostingTypeNames`, `oomAdjReasonName`, `enums.ts:231`) are exported for the
-curated detail cards that build strings directly rather than going through the
-grid's renderer map.
-
 ```mermaid
 flowchart LR
-  intr["__intrinsic_android_am_*"] --> views["dumpsys_source.ts: _ps_* views"]
+  intr["__intrinsic_android_process_state_*<br/>(enum fields already resolved to names)"] --> views["relations.ts: _ps_* views"]
   views --> grid["grid_helpers.ts: gridSchema/gridCard"]
-  grid --> renders["enums.ts: ENUM_RENDERERS (scalar/bits)"]
-  renders --> ui["DataGrid cells (names shown, raw int sorted)"]
+  grid --> ui["DataGrid cells (display strings; pid links; optional delta)"]
 ```
